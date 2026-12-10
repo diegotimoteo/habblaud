@@ -367,6 +367,23 @@ describe('projeção: regras', () => {
     expect(JSON.stringify(u)).not.toContain('grok');
   });
 
+  it('agentes do omp ficam fora: o protocolo não tem essa ferramenta, e eles não saem rotulados como Claude', () => {
+    const rooms = [room('/p/claude'), room('/p/omp')];
+    const agents = [
+      agent('m1', '/p/claude'),
+      agent('o1', '/p/omp', { provider: 'omp', account: '.omp' }),
+      agent('o2', '/p/omp', { kind: 'sub', provider: 'omp', parentId: 'o1', account: '.omp' }),
+      agent('o3', '/p/claude', { provider: 'omp', account: '.omp' }),
+    ];
+    const ids = new FakeIds();
+    const u = project(input(rooms, agents), ids, NOW);
+    expect(validate(u)).toEqual([]);
+    expect(agentsOf(u).map((a) => a.provider)).toEqual(['claude']);
+    expect(u.floors).toHaveLength(1);
+    expect(ids.calls.some((c) => c.startsWith('o') || c === '/p/omp')).toBe(false);
+    expect(JSON.stringify(u)).not.toContain('/p/omp');
+  });
+
   it('tokens só com tokensVisible, arredondados a 2 algarismos', () => {
     const base = input([room('/p/a')], [agent('m1', '/p/a')], { tokens: { day: 1_234_567, week: 98_765_432.7 } });
     expect(project(base, new FakeIds(), NOW).tokens).toEqual({ day: 1_200_000, week: 99_000_000 });

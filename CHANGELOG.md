@@ -45,6 +45,9 @@ do meio (0.**3**.0).
 
 ### Corrigido
 
+- **Agentes do omp no Habblaud World:** subiam ao prédio rotulados como Claude Code, porque o protocolo do mundo só
+  conhece Claude Code e Codex. Agora ficam fora do pacote, como os do Grok Build e do OpenCode: no escritório nada
+  muda, e uma sala só com agentes do omp não vira andar no World.
 - **Pergunta paralela cancelada ainda gastava tokens:** parar uma pergunta do bate-papo paralelo que ainda esperava
   na fila não a tirava dela, e o omp a respondia assim mesmo (e recusava a pergunta seguinte). Agora ela sai da fila
   na hora do cancelamento.
