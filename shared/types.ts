@@ -15,9 +15,14 @@ export type AgentKind = 'main' | 'sub';
  * `provider` é opcional e AUSENTE quer dizer 'claude' (tudo o que existia antes do Codex continua igual).
  * - claude: Claude Code;
  * - codex: OpenAI Codex (CLI `codex` e o app desktop, que gravam no mesmo CODEX_HOME);
- * - omp: oh-my-pi (CLI `omp`, can1357/oh-my-pi), que grava as sessões em ~/.omp/agent/sessions.
+ * - omp: oh-my-pi (CLI `omp`, can1357/oh-my-pi), que grava as sessões em ~/.omp/agent/sessions;
+ * - opencode: OpenCode (servidor `opencode serve`, API v2; fonte em sources/opencode/);
+ * - grok: Grok Build, a CLI `grok` (pasta ~/.grok / GROK_HOME; fonte em sources/grok/). O editor e os cloud agents
+ *   não entram por aqui;
+ * - external: agente de uma ferramenta sem suporte próprio, que entra mandando eventos para
+ *   POST /api/external/events (server/sources/external/source.ts). Uma conta por ferramenta: o nome dela é o da conta.
  */
-export type Provider = 'claude' | 'codex' | 'omp';
+export type Provider = 'claude' | 'codex' | 'omp' | 'opencode' | 'grok' | 'external';
 
 /**
  * Estado de alto nível de um agente — é o que dirige o comportamento do personagem.
@@ -91,6 +96,11 @@ export interface Activity {
   error?: boolean;
   /** Perguntas completas de um AskUserQuestion (kind 'ask'), para o escritório mostrar as opções. */
   questions?: AskQuestion[];
+  /**
+   * Quantas perguntas do AskUserQuestion o escritório NÃO mostra (acima de MAX_QUESTIONS). Acima de zero, responder
+   * por aqui não dá e a página diz isso: o hook precisa de resposta para todas, e o escritório não as tem todas.
+   */
+  questionsHidden?: number;
 }
 
 /**
@@ -105,6 +115,36 @@ export interface AskQuestion {
   multiSelect?: boolean;
   /** `index` = posição da opção em `options` do original: é ela que volta na resposta (PermissionAnswer). */
   options: Array<{ index: number; label: string; description?: string }>;
+}
+
+/**
+ * Pergunta de fim de turno que dá para responder pelo escritório mandando uma mensagem (POST /api/messages). Vem da
+ * ferramenta do app do Claude Code que monta a caixa de "próximo passo" (APP_WRAP_UP_TOOL em shared/activity.ts).
+ * Não é um pedido de permissão: a sessão não fica presa esperando, e a resposta é texto, como se fosse digitado.
+ * Vale enquanto a sessão não receber um prompt novo (o parser a apaga no próximo prompt).
+ */
+export interface PendingReply {
+  /** Id do tool_use que fez a pergunta: muda a cada pergunta nova. */
+  id: string;
+  /** A pergunta ("Commito essa mudança?"). */
+  ask: string;
+  /** Resumo do que o agente fez, quando a chamada trouxer. */
+  recap?: string;
+  /** Botões de resposta, na ordem da chamada (o primeiro é a recomendação do agente). */
+  options: ReplyOption[];
+  /** Epoch ms da pergunta. */
+  at: number;
+  /** O agente disse que está parado esperando a resposta. */
+  blocked?: true;
+}
+
+export interface ReplyOption {
+  /** Texto do botão ("Commita"). */
+  label: string;
+  /** O que vai para a sessão ao clicar. Ausente = só o Claude Code faz (ver `appAction`). */
+  message?: string;
+  /** Ação do próprio app do Claude Code (commit, create_pr...), que o Habblaud não tem como fazer. */
+  appAction?: string;
 }
 
 export type TaskStatus = 'pending' | 'in_progress' | 'completed';
@@ -127,6 +167,8 @@ export interface AgentStats {
   linesRemoved?: number;
   /** Total de subagentes disparados por este agente. */
   subagents: number;
+  /** Vezes que a conversa foi compactada; ausente = nenhuma (ou o provedor não informa). */
+  compactions?: number;
 }
 
 export interface AgentInfo {
@@ -192,6 +234,8 @@ export interface AgentInfo {
    * e perguntou pela caixa de entrada há pouco. Ver POST /api/messages.
    */
   canMessage?: boolean;
+  /** Pergunta de fim de turno esperando resposta (ver PendingReply). Responder = mandar uma mensagem. */
+  reply?: PendingReply;
 }
 
 export interface RoomInfo {
@@ -305,6 +349,15 @@ export interface OmpProviderUsage {
   fetchedAt: number;
 }
 
+/** Uma janela de uso como o Codex informa no `rate_limits` (identificada pela duração, não pela posição). */
+export interface UsageWindowInfo {
+  /** Duração da janela em minutos (300 = 5 h, 10080 = semana). */
+  windowMinutes: number;
+  usedPercent: number;
+  /** Epoch ms do reset, se o Codex informou. */
+  resetsAt?: number;
+}
+
 export interface AccountUsage {
   /** Sessão de 5 horas. */
   fiveHour?: UsageWindow;
@@ -335,6 +388,8 @@ export interface AccountUsage {
    * esgotados). Não é "0% usado": as janelas ficam ausentes.
    */
   noQuota?: boolean;
+  /** Codex: os medidores que o plano tem, na ordem dos rate_limits (primary, secondary). Ausente = use fiveHour/sevenDay. */
+  windows?: UsageWindowInfo[];
   /** Quando os números foram obtidos na origem (epoch ms). */
   fetchedAt: number;
 }
@@ -619,6 +674,8 @@ export interface DeliveryInfo {
   agentId?: string;
   /** Nome do agente (o do escritório) ou o título da sessão. */
   agentName?: string;
+  /** Aparência do agente, guardada enquanto ele esteve no escritório: o avatar continua depois que ele sai. */
+  appearance?: Pick<AgentInfo, 'seed' | 'look' | 'kind' | 'parts'>;
   project?: string;
   /** O que foi pedido (uma linha). */
   request: string;
@@ -660,6 +717,26 @@ export interface PermissionSuggestionInfo {
   destination: string;
 }
 
+/** Risco de aprovar um pedido, para quem não é programador (shared/explain.ts). */
+export type PlainRisk = 'baixo' | 'medio' | 'alto';
+
+/**
+ * Explicação em linguagem de leigo de um pedido de permissão (shared/explain.ts): o que o agente quer fazer e onde,
+ * em palavras (nunca só o caminho cru), o risco de aprovar e por quê. Montada sem modelo de IA; HABBLAUD_EXPLICAR=claude
+ * refina o `what` com o Claude Code local (server/permissions/explain-claude.ts), sem mudar o risco.
+ */
+export interface PlainExplanation {
+  /** "O agente quer gravar o arquivo estado.json no caderno interno do Claude Code (~/.claude)." */
+  what: string;
+  /** "Risco baixo: não mexe nos seus projetos." */
+  why?: string;
+  risk: PlainRisk;
+  /** "Logo antes, o agente estava: rodando testes." */
+  context?: string;
+  /** O `what` foi refinado pelo Claude Code local (HABBLAUD_EXPLICAR=claude). */
+  refined?: boolean;
+}
+
 /**
  * Pedido de permissão pendente que dá para responder pelo Habblaud: o hook PermissionRequest do Claude Code
  * (mod/habblaud-permissoes/hooks/permission-hook.mjs) o registra e fica esperando a decisão. Só existe com bind local (a mesma
@@ -683,6 +760,8 @@ export interface PermissionRequestInfo {
   inputKind?: TerminalInputKind;
   /** Pedido de um subagente que o Habblaud ainda não mostra: o tipo dele (ex.: "Explore"). */
   subagent?: string;
+  /** Explicação em linguagem de leigo (o que, onde, risco). Ausente nas perguntas do AskUserQuestion. */
+  plain?: PlainExplanation;
   /** Regras "sempre permitir" que podem ser aplicadas junto com a aprovação. */
   suggestions?: PermissionSuggestionInfo[];
   /**
@@ -695,7 +774,14 @@ export interface PermissionRequestInfo {
   createdAt: number;
   /** Quando o hook desiste de esperar e o pedido passa a valer só no terminal. */
   expiresAt: number;
+  /** 'parallel' = pedido do canal do app-server (vale a 1ª resposta, escritório ou terminal); ausente = como hoje. */
+  mode?: 'blocking' | 'parallel';
+  /** Decisões que o canal oferece (só 'parallel'). */
+  decisions?: CodexDecision[];
 }
+
+/** Decisão de um pedido de aprovação do app-server do Codex (pedidos 'parallel'). */
+export type CodexDecision = 'accept' | 'acceptForSession' | 'decline' | 'cancel';
 
 /**
  * Resposta a uma pergunta do AskUserQuestion, por POSIÇÃO (AskQuestion.index e o `index` das opções): o hook troca
@@ -725,6 +811,8 @@ export interface PermissionDecision {
   suggestion?: number;
   /** Resposta (`answer`): uma por pergunta do pedido. */
   answers?: PermissionAnswer[];
+  /** Aprovação: vale para a sessão inteira (acceptForSession). */
+  forSession?: boolean;
 }
 
 // ------------------------------------------------------------------ mensagens pelo escritório
@@ -780,4 +868,17 @@ export interface InboxMessage {
   control?: { model?: string; thinking?: string };
   /** Pergunta do bate-papo paralelo para a extensão do omp: sem texto e sem atividade no feed. */
   aside?: AsideRequest;
+}
+
+/**
+ * Comando de barra que uma sessão do Claude Code tem (o plugin habblaud-mensagens manda a lista junto da pergunta
+ * pela caixa de entrada; a página a busca em GET /api/messages/commands/:agentId para o menu da caixa de mensagem).
+ */
+export interface SessionCommand {
+  /** O nome, sem a barra. */
+  name: string;
+  /** Uma linha, mascarada e cortada; vazia quando o comando não tem descrição. */
+  description: string;
+  /** De onde vem: do Claude Code, de um plugin, um arquivo do usuário ou do projeto, ou um servidor MCP. */
+  source: 'builtin' | 'plugin' | 'user' | 'mcp';
 }
