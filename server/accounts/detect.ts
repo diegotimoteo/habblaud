@@ -9,9 +9,10 @@
 // contas do Codex: ver sources/codex/accounts.ts). Credenciais nunca são lidas e nada disso vai para o log.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Provider } from '../../shared/types';
 import { tr } from '../../shared/i18n';
+import { isWsl, WSL_MOUNTS } from '../wsl';
 
 export interface DetectedAccount {
   id: string;
@@ -80,6 +81,17 @@ function isDir(p: string): boolean {
     return statSync(p).isDirectory();
   } catch {
     return false;
+  }
+}
+
+/** Nomes das subpastas (e links) de uma pasta; ilegível ou inexistente = nenhuma. */
+function listDirs(p: string): string[] {
+  try {
+    return readdirSync(p, { withFileTypes: true })
+      .filter((e) => e.isDirectory() || e.isSymbolicLink())
+      .map((e) => e.name);
+  } catch {
+    return [];
   }
 }
 
@@ -174,6 +186,40 @@ export function codexDirsRefused(env: NodeJS.ProcessEnv = process.env, home: str
   return scanClaudeDirs(env, home).codex;
 }
 
+/**
+ * Config dirs do Claude Code do WINDOWS vistos do WSL: `<mounts>/<unidade>/Users/<perfil>/.claude*` com `projects/`
+ * ou `sessions/`. Fora do WSL, nenhum. Só para OBSERVAR: os instaladores (hooks, mod, statusline) usam
+ * discoverClaudeDirs e nunca gravam no Claude Code do Windows.
+ */
+export function discoverWindowsClaudeDirs(env: NodeJS.ProcessEnv = process.env, mounts: string = WSL_MOUNTS): string[] {
+  if (!isWsl(env)) return [];
+  const found: string[] = [];
+  for (const drive of listDirs(mounts).filter((name) => /^[a-z]$/.test(name))) {
+    const users = join(mounts, drive, 'Users');
+    for (const profile of listDirs(users)) {
+      for (const name of listDirs(join(users, profile))) {
+        const p = join(users, profile, name);
+        if (name.startsWith('.claude') && isClaudeDir(p)) found.push(p);
+      }
+    }
+  }
+  return found.sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Config dirs que o SERVIDOR observa: os de discoverClaudeDirs e, no WSL, os do Claude Code do Windows
+ * (discoverWindowsClaudeDirs). HABBLAUD_CLAUDE_DIRS continua substituindo tudo.
+ */
+export function discoverObservedClaudeDirs(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = env.HOME || homedir(),
+  mounts: string = WSL_MOUNTS,
+): string[] {
+  const dirs = discoverClaudeDirs(env, home);
+  if (splitList(env.HABBLAUD_CLAUDE_DIRS).length) return dirs;
+  return [...new Set([...dirs, ...discoverWindowsClaudeDirs(env, mounts)])];
+}
+
 function scanClaudeDirs(env: NodeJS.ProcessEnv, home: string): { dirs: string[]; codex: string[] } {
   const codex: string[] = [];
   /** Fora se for do Codex (anotado em `codex`). */
@@ -221,7 +267,7 @@ function scanClaudeDirs(env: NodeJS.ProcessEnv, home: string): { dirs: string[];
 
 const ALIAS_RE = /^\s*alias\s+([A-Za-z0-9_][A-Za-z0-9_.-]*)=(?:'([^']*)'|"((?:[^"\\]|\\.)*)")\s*(?:#.*)?$/;
 /** O que identifica o alias de cada ferramenta: o comando invocado e a variável com a pasta da conta. */
-const ALIAS_TOOLS: Record<Provider, { invokes: RegExp; dir: RegExp }> = {
+const ALIAS_TOOLS: Record<'claude' | 'codex' | 'omp' | 'grok', { invokes: RegExp; dir: RegExp }> = {
   claude: {
     invokes: /(?:^|[\s;&|(])(?:[\w.~/-]*\/)?claude(?=$|[\s;&|)])/,
     dir: /\bCLAUDE_CONFIG_DIR=(?:"([^"]*)"|'([^']*)'|([^\s;&|]+))/,
@@ -234,14 +280,18 @@ const ALIAS_TOOLS: Record<Provider, { invokes: RegExp; dir: RegExp }> = {
     invokes: /(?:^|[\s;&|(])(?:[\w.~/-]*\/)?omp(?=$|[\s;&|)])/,
     dir: /\bPI_CODING_AGENT_DIR=(?:"([^"]*)"|'([^']*)'|([^\s;&|]+))/,
   },
+  grok: {
+    invokes: /(?:^|[\s;&|(])(?:[\w.~:\\/-]*[/\\])?grok(?:\.exe)?(?=$|[\s;&|)])/,
+    dir: /\bGROK_HOME=(?:"([^"]*)"|'([^']*)'|([^\s;&|]+))/,
+  },
 };
 
 /**
- * Extrai os aliases de shell que invocam a ferramenta (`claude`, `codex` ou `omp`), com a pasta da conta
- * (CLAUDE_CONFIG_DIR, CODEX_HOME ou PI_CODING_AGENT_DIR). Considera SOMENTE linhas `alias NOME='...'` (ou com aspas
- * duplas); qualquer outra linha é ignorada.
+ * Extrai os aliases de shell que invocam a ferramenta (`claude`, `codex`, `omp` ou `grok`), com a pasta da conta
+ * (CLAUDE_CONFIG_DIR, CODEX_HOME, PI_CODING_AGENT_DIR ou GROK_HOME). Considera SOMENTE linhas `alias NOME='...'` (ou
+ * com aspas duplas); qualquer outra linha é ignorada.
  */
-export function parseToolAliases(text: string, home: string, tool: Provider): ClaudeAlias[] {
+export function parseToolAliases(text: string, home: string, tool: 'claude' | 'codex' | 'omp' | 'grok'): ClaudeAlias[] {
   const { invokes, dir: dirRe } = ALIAS_TOOLS[tool];
   const out: ClaudeAlias[] = [];
   for (const line of text.split(/\r?\n/)) {
@@ -262,7 +312,7 @@ export function parseClaudeAliases(text: string, home: string): ClaudeAlias[] {
 }
 
 /** Lê os aliases da ferramenta (padrão: o `claude`) dos arquivos de inicialização do shell do usuário. */
-export function readShellAliases(home: string, tool: Provider = 'claude'): ClaudeAlias[] {
+export function readShellAliases(home: string, tool: 'claude' | 'codex' | 'omp' | 'grok' = 'claude'): ClaudeAlias[] {
   const out: ClaudeAlias[] = [];
   for (const f of RC_FILES) {
     try {
@@ -312,10 +362,11 @@ export function meaningfulOrganization(organization: string | undefined, email: 
 
 /**
  * Lê do config global do Claude Code ($HOME/.claude.json para a conta padrão, <dir>/.claude.json
- * para as demais) apenas a identificação da conta e o cache de uso.
+ * para as demais) apenas a identificação da conta e o cache de uso. A conta padrão de OUTRO perfil (a pasta
+ * `.claude` do Claude Code do Windows, vista do WSL) também guarda o dela ao lado da pasta.
  */
 export function readGlobalConfig(dir: string, home: string): GlobalConfigInfo {
-  const candidates = isDefaultDir(dir, home) ? [join(home, '.claude.json'), join(dir, '.claude.json')] : [join(dir, '.claude.json')];
+  const candidates = basename(dir) === '.claude' ? [join(dirname(dir), '.claude.json'), join(dir, '.claude.json')] : [join(dir, '.claude.json')];
   let fallback: GlobalConfigInfo | undefined;
   for (const file of candidates) {
     if (!existsSync(file)) continue;
@@ -396,7 +447,8 @@ export function detectAccounts(dirs: string[], opts: { home?: string; env?: Node
       id: p.id,
       configDir: str(p.ov?.configDir) ?? p.dir,
       short,
-      name: str(p.ov?.name) ?? tr('Conta {0}', [short]),
+      // Uma conta só leva o nome da ferramenta (como a do Codex); com várias, o atalho as distingue.
+      name: str(p.ov?.name) ?? (dirs.length > 1 ? tr('Conta {0}', [short]) : 'Claude Code'),
       color: str(p.ov?.color) ?? ACCOUNT_COLORS[i % ACCOUNT_COLORS.length],
     };
     const email = str(p.ov?.email) ?? p.cfg.email;

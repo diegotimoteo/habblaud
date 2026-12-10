@@ -31,7 +31,7 @@
 import { PART_KEYS, parseAppearanceParts, parseCharacterName, type AppearanceParts } from '../appearance';
 import { hash32 } from '../hash';
 import { tr } from '../i18n';
-import type { AccountInfo, AgentInfo, AgentStatus, OfficeSnapshot, RoomInfo } from '../types';
+import type { AccountInfo, AgentInfo, AgentStatus, OfficeSnapshot, Provider, RoomInfo } from '../types';
 import { floorLabel } from './floor-labels';
 import { UPLINK_LIMITS, type BuildingPatchMessage, type WorldAgent, type WorldBuildingDetail, type WorldBuildingPublic } from './protocol';
 
@@ -49,14 +49,19 @@ export function isWorldId(id: string): boolean {
 }
 
 /**
- * Contas fictícias da visita, uma por ferramenta que existe no protocolo do mundo (claude, codex): só o nome da
- * ferramenta, a letra e a cor (sem e-mail nem uso). Um agente local de outra ferramenta (omp) sobe como claude.
+ * Ferramentas que existem no mundo (os agentes externos nunca sobem: ver projection.ts). O omp não tem conta própria
+ * na visita: o protocolo só conhece claude e codex, e um agente local do omp sobe como claude (projection.ts).
  */
-export const WORLD_TOOL_ACCOUNTS: Readonly<Record<WorldAgent['provider'], { short: string; name: string; color: string }>> = {
+type WorldProvider = Exclude<Provider, 'external' | 'grok' | 'omp'>;
+
+/** Contas fictícias da visita, uma por ferramenta: só o nome da ferramenta, a letra e a cor (sem e-mail nem uso). */
+export const WORLD_TOOL_ACCOUNTS: Readonly<Record<WorldProvider, { short: string; name: string; color: string }>> = {
   claude: { short: 'C', name: 'Claude Code', color: '#f08a3c' },
   codex: { short: 'X', name: 'Codex', color: '#a77bf3' },
+  // Nunca vem do mundo (PROVIDERS abaixo só tem claude e codex): entrada só para o Record<Provider> continuar completo.
+  opencode: { short: 'O', name: 'OpenCode', color: '#5ab0a0' },
 };
-const PROVIDERS: readonly WorldAgent['provider'][] = ['claude', 'codex'];
+const PROVIDERS: readonly WorldProvider[] = ['claude', 'codex'];
 /** Status que existem no mundo; um que esta versão não conhece vira 'idle' (passeia, sem prometer nada). */
 const STATUSES: readonly AgentStatus[] = ['working', 'waiting', 'idle', 'shell'];
 
@@ -178,7 +183,7 @@ function build(floors: WorldBuildingDetail['floors'], hidden: boolean, now: numb
 function agentInfo(a: WorldAgent, roomId: string, now: number, present: ReadonlySet<string>): AgentInfo {
   const id = worldId(a.id);
   const kind = a.kind === 'sub' ? 'sub' : 'main';
-  const provider: WorldAgent['provider'] = PROVIDERS.includes(a.provider) ? a.provider : 'claude';
+  const provider: WorldProvider = (PROVIDERS as readonly string[]).includes(a.provider) ? (a.provider as WorldProvider) : 'claude';
   const status: AgentStatus = STATUSES.includes(a.status) ? a.status : 'idle';
   const info: AgentInfo = {
     id,
